@@ -25,6 +25,8 @@ on:
 # repositorio para o checkout. Sem escopo de escrita mesmo por padrao.
 permissions:
   contents: read
+  # Para o aviso de falha consultar como terminou a passada anterior.
+  actions: read
 
 concurrency:
   # Duas passadas sobrepostas poderiam avisar duas vezes o mesmo alerta. O
@@ -104,7 +106,32 @@ jobs:
         # de 09/10/2026. Agora e uma consulta na conexao que a checagem ja
         # abre, e o Alembic so roda quando ha o que aplicar.
         # --no-sync: sem ele o `uv run` baixa o grupo dev (mypy, ruff, pytest).
-        run: uv run --no-sync scanner alerta checar --migrar-antes
+        # A saida vai tambem para um arquivo, onde o aviso de falha procura o
+        # erro de cota do Neon. `shell: bash` liga o pipefail: sem ele o
+        # `| tee` engoliria a falha.
+        shell: bash
+        run: uv run --no-sync scanner alerta checar --migrar-antes 2>&1 | tee -a "$RUNNER_TEMP/saida.log"
+
+      # Roda 108 vezes por pregao: um problema que dura (o banco fora, a cota do
+      # Neon estourada) mandava um aviso igual a cada 5 minutos. Agora avisa na
+      # primeira falha da sequencia e, quando volta, avisa que voltou.
+      - name: Avisar no Telegram que voltou a funcionar
+        if: ${{ success() && steps.pregao.outputs.aberto == 'true' && env.SCANNER_TELEGRAM_BOT_TOKEN != '' && env.SCANNER_TELEGRAM_CHAT_ID != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          anterior=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rompimentos.yml/runs?status=completed&per_page=1" \
+            --jq '.workflow_runs[0].conclusion // ""' 2>/dev/null || true)
+          if [ "$anterior" != failure ]; then
+            exit 0
+          fi
+          texto='✅ <b>A checagem de rompimentos voltou a funcionar</b>'
+          curl -sS --retry 3 --retry-delay 2 --retry-connrefused -o /dev/null -X POST \
+            "https://api.telegram.org/bot${SCANNER_TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="$SCANNER_TELEGRAM_CHAT_ID" \
+            -d parse_mode=HTML \
+            --data-urlencode "text=$texto"
 
       # Sem isto, uma falha aqui e indistinguivel de "nada rompeu": o job fica
       # vermelho numa aba que ninguem abre e o alerta simplesmente nao chega.
@@ -114,10 +141,21 @@ jobs:
         if: ${{ failure() && env.SCANNER_TELEGRAM_BOT_TOKEN != '' && env.SCANNER_TELEGRAM_CHAT_ID != '' }}
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           RES_PREGAO: ${{ steps.pregao.outcome }}
           RES_DEPS: ${{ steps.deps.outcome }}
           RES_CHECAGEM: ${{ steps.checagem.outcome }}
         run: |
+          # So a primeira falha da sequencia avisa. A passada em andamento nao
+          # conta como "completed", entao a primeira da lista e a anterior. Se a
+          # consulta falhar, avisa: na duvida, melhor um aviso a mais que nenhum.
+          anterior=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rompimentos.yml/runs?status=completed&per_page=1" \
+            --jq '.workflow_runs[0].conclusion // ""' 2>/dev/null || true)
+          if [ "$anterior" = failure ]; then
+            echo "::notice::A passada anterior tambem falhou e ja avisou; sem novo aviso"
+            exit 0
+          fi
+
           onde="passo desconhecido"
           if [ "$RES_PREGAO" = failure ]; then
             onde="conferencia do calendario da B3"
@@ -126,9 +164,13 @@ jobs:
           elif [ "$RES_CHECAGEM" = failure ]; then
             onde="migrations ou checagem dos alertas de preco"
           fi
+          motivo=""
+          if grep -q "exceeded the quota" "$RUNNER_TEMP/saida.log" 2>/dev/null; then
+            motivo='\nMotivo: o Neon recusou a conexao por cota estourada do plano gratuito. Volta sozinho quando a cota renovar, ou com upgrade do plano.'
+          fi
 
           onde=$(printf '%s' "$onde" | tr -d '<>&')
-          texto=$(printf '⚠️ <b>A checagem de rompimentos falhou</b>\nOnde: %s\n\nOs alertas de preco continuam ativos e a proxima passada tenta de novo.\n\n<a href="%s/%s/actions/runs/%s">ver o que aconteceu</a>' \
+          texto=$(printf "⚠️ <b>A checagem de rompimentos falhou</b>\nOnde: %s${motivo}\n\nOs alertas de preco continuam ativos e as proximas passadas tentam de novo. Nao aviso de novo ate voltar a funcionar.\n\n<a href=\"%s/%s/actions/runs/%s\">ver o que aconteceu</a>" \
             "$onde" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
 
           curl -sS --retry 3 --retry-delay 2 --retry-connrefused -o /dev/null -X POST \

@@ -16,8 +16,11 @@ name: cripto rompimentos
 on:
   workflow_dispatch:
 
+# `actions: read` deixa o aviso de falha consultar como terminou a passada
+# anterior (ver o ultimo passo). Nada de escrita.
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: cripto-rompimentos
@@ -47,7 +50,11 @@ jobs:
 
       - name: Checar as entradas de cripto
         id: checagem
-        run: uv run --no-sync scanner alerta checar --migrar-antes
+        # `shell: bash` liga o pipefail: sem ele o `| tee` engoliria a falha.
+        shell: bash
+        # A saida vai tambem para um arquivo: o aviso de falha procura nela o
+        # erro de cota do Neon para dizer o motivo em vez de "falhou".
+        run: uv run --no-sync scanner alerta checar --migrar-antes 2>&1 | tee -a "$RUNNER_TEMP/saida.log"
 
       - name: Sinais do estudo (RSI no diario, compressao na venda no 4h)
         id: sinais
@@ -56,16 +63,49 @@ jobs:
         # aviso no Telegram) e o acompanhamento dos abertos ate o stop, o alvo
         # ou o prazo. Ver src/scanner/cripto/estudo.py.
         if: ${{ !cancelled() }}
-        run: uv run --no-sync scanner cripto sinais
+        shell: bash
+        run: uv run --no-sync scanner cripto sinais 2>&1 | tee -a "$RUNNER_TEMP/saida.log"
+
+      # Roda de 15 em 15 minutos, o dia todo: um problema que dura (o banco fora,
+      # a cota do Neon estourada) mandava 96 avisos iguais por dia. Agora avisa
+      # na primeira falha da sequencia e, quando volta, avisa que voltou.
+      - name: Avisar no Telegram que voltou a funcionar
+        if: ${{ success() && env.SCANNER_TELEGRAM_BOT_TOKEN != '' && env.SCANNER_TELEGRAM_CHAT_ID != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          anterior=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/cripto-rompimentos.yml/runs?status=completed&per_page=1" \
+            --jq '.workflow_runs[0].conclusion // ""' 2>/dev/null || true)
+          if [ "$anterior" != failure ]; then
+            exit 0
+          fi
+          texto='✅ <b>A checagem das entradas de cripto voltou a funcionar</b>'
+          curl -sS --retry 3 --retry-delay 2 --retry-connrefused -o /dev/null -X POST \
+            "https://api.telegram.org/bot${SCANNER_TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="$SCANNER_TELEGRAM_CHAT_ID" \
+            -d parse_mode=HTML \
+            --data-urlencode "text=$texto"
 
       - name: Avisar no Telegram se algo falhou
         if: ${{ failure() && env.SCANNER_TELEGRAM_BOT_TOKEN != '' && env.SCANNER_TELEGRAM_CHAT_ID != '' }}
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           RES_DEPS: ${{ steps.deps.outcome }}
           RES_CHECAGEM: ${{ steps.checagem.outcome }}
           RES_SINAIS: ${{ steps.sinais.outcome }}
         run: |
+          # So a primeira falha da sequencia avisa. A passada em andamento nao
+          # conta como "completed", entao a primeira da lista e a anterior. Se a
+          # consulta falhar, avisa: na duvida, melhor um aviso a mais que nenhum.
+          anterior=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/cripto-rompimentos.yml/runs?status=completed&per_page=1" \
+            --jq '.workflow_runs[0].conclusion // ""' 2>/dev/null || true)
+          if [ "$anterior" = failure ]; then
+            echo "::notice::A passada anterior tambem falhou e ja avisou; sem novo aviso"
+            exit 0
+          fi
+
           onde="passo desconhecido"
           if [ "$RES_DEPS" = failure ]; then
             onde="instalacao das dependencias"
@@ -74,7 +114,11 @@ jobs:
           elif [ "$RES_SINAIS" = failure ]; then
             onde="sinais do estudo (RSI e compressao na venda)"
           fi
-          texto=$(printf '⚠️ <b>A checagem das entradas de cripto falhou</b>\nOnde: %s\n\nOs alertas continuam ativos e a proxima passada tenta de novo.\n\n<a href="%s/%s/actions/runs/%s">ver o que aconteceu</a>' \
+          motivo=""
+          if grep -q "exceeded the quota" "$RUNNER_TEMP/saida.log" 2>/dev/null; then
+            motivo='\nMotivo: o Neon recusou a conexao por cota estourada do plano gratuito. Volta sozinho quando a cota renovar, ou com upgrade do plano.'
+          fi
+          texto=$(printf "⚠️ <b>A checagem das entradas de cripto falhou</b>\nOnde: %s${motivo}\n\nOs alertas continuam ativos e as proximas passadas tentam de novo. Nao aviso de novo ate voltar a funcionar.\n\n<a href=\"%s/%s/actions/runs/%s\">ver o que aconteceu</a>" \
             "$onde" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
           curl -sS --retry 3 --retry-delay 2 --retry-connrefused -o /dev/null -X POST \
             "https://api.telegram.org/bot${SCANNER_TELEGRAM_BOT_TOKEN}/sendMessage" \

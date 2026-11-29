@@ -28,6 +28,11 @@ concurrency:
 
 jobs:
   checar:
+    # PAUSADO em 29/11/2026, a pedido do usuario: o Neon esta recusando conexao
+    # por cota estourada, e cada passada falhada gerava e-mail do GitHub. Com o
+    # job pulado a passada nao falha e nao gera e-mail. Para religar quando o
+    # Neon voltar, apague esta linha `if: false`.
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
